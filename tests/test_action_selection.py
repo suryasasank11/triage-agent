@@ -123,6 +123,9 @@ def test_exactly_one_followup_lookup_for_missing_evidence(stub_run, resolved):
         run.record.assert_awaited_once()
     else:
         assert "__interrupt__" in result
+        assert result["review_verdict"] == "pass"
+        assert result["unsupported_claims"] == [] and result["missing_evidence"] == missing
+        assert result["gate_decision"] == "escalate"
         run.record.assert_not_awaited()
 
 

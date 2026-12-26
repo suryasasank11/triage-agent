@@ -13,6 +13,8 @@ comparison against a single-pass baseline is ready for offline review.
 The agent decides *what to say*; the graph decides *what's allowed to happen*.
 Content (classification, action selection, drafting, review) comes from the LLM.
 Plain Python owns the lookup budget, auto-send eligibility, and escalation.
+The classification schema limits the model to the supported categories. Invalid
+classifications go to human review.
 Two independent safety layers: sensitive categories (refunds, billing,
 health/legal) are force-escalated regardless of model confidence, and replies
 are written to a local outbox — nothing is emailed.
@@ -117,11 +119,17 @@ count MCP attempts, including recording the decision. Per-ticket latency covers
 the system's decision and final write, excluding scoring and MCP session setup.
 The Markdown report and raw JSONL go to the ignored `eval/.runs/` directory.
 
-The opt-in live reviewer eval holds each draft fixed and varies the policy
-evidence. It reports unsupported replies accepted and supported replies rejected
-separately. It uses the Anthropic API and runs only when invoked explicitly.
+### Grounding comparison
 
     python -m eval.grounding_eval_live
+
+The opt-in live eval runs the original and evidence-aware reviewers on the same
+six paired fixtures. Each pair holds the ticket and draft fixed and varies the
+policy evidence. Both reviewers are scored at the same application queueing gate
+with confidence held fixed. The original reviewer sees only the category and
+draft, so its review contributes no evidence flags. The table separates raw
+verdicts from queueing eligibility for unsupported and supported replies. The
+eval writes per-review decisions to `eval/.runs/grounding.jsonl`.
 
 ## Layout
 

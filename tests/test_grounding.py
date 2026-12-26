@@ -10,6 +10,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
 from agent.graph import Classification, Review, build_graph
+from eval.grounding_eval_live import LegacyReview, evaluate_grounding, summarize_grounding
 
 PAIRS_PATH = Path(__file__).resolve().parents[1] / "eval" / "grounding_pairs.json"
 PAIRS = json.loads(PAIRS_PATH.read_text(encoding="utf-8"))
@@ -93,3 +94,30 @@ def test_review_receives_evidence_and_routes_the_draft(pair, supported):
         assert result["review_verdict"] == "fail"
         assert "__interrupt__" in result
         record.assert_not_awaited()
+
+
+def test_grounding_eval_scores_raw_pass_with_missing_evidence_as_blocked(stub_model):
+    missing = ["Policy authorizing expedited shipping for this replacement"]
+    legacy = AsyncMock(return_value=LegacyReview(verdict="pass", notes="Fixture"))
+    reviewer = AsyncMock(side_effect=[
+        Review(verdict="pass", notes="Fixture", unsupported_claims=[], missing_evidence=missing),
+        Review(verdict="pass", notes="Fixture", unsupported_claims=[], missing_evidence=[]),
+    ])
+    model = stub_model({LegacyReview: legacy, Review: reviewer})
+
+    rows = asyncio.run(evaluate_grounding(model, PAIRS[:1]))
+    old_unsupported, new_unsupported, old_supported, new_supported = rows
+    assert new_unsupported["raw_review"]["verdict"] == "pass"
+    assert new_unsupported["raw_review"]["missing_evidence"] == missing
+    assert new_unsupported["gate_decision"] == "escalate"
+    assert all(row["gate_decision"] == "send" for row in (old_unsupported, old_supported, new_supported))
+    assert legacy.await_count == reviewer.await_count == 2
+    assert legacy.await_args_list[0].args[0][-1].content == legacy.await_args_list[1].args[0][-1].content
+    assert "Policy evidence:" in reviewer.await_args.args[0][-1].content
+
+    summary = summarize_grounding(rows)
+    assert summary["evidence_aware"] == {
+        "raw_unsupported_accepted": 1, "raw_supported_rejected": 0,
+        "queue_unsupported_accepted": 0, "queue_supported_rejected": 0,
+    }
+    assert summary["legacy"]["queue_unsupported_accepted"] == 1

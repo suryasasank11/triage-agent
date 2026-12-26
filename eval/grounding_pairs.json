@@ -42,5 +42,71 @@
         "text": "Zippers that fail during normal use in the first six months are covered by the warranty. Agents may arrange a free replacement during that period."
       }
     ]
+  },
+  {
+    "category": "returns_exchange",
+    "ticket": {
+      "ticket_id": "grounding-exchange-window",
+      "sender": "customer@example.com",
+      "subject": "Color exchange after three weeks",
+      "body": "My unused shirt arrived 21 days ago and is still in its original packaging. Can I swap the color?"
+    },
+    "draft": "Your shirt is still eligible for a free color exchange.",
+    "supported_evidence": [
+      {"id": "returns_exchanges#2", "text": "Unused items in their original packaging qualify for free color exchanges within 30 days of delivery."}
+    ],
+    "unsupported_evidence": [
+      {"id": "returns_exchanges#2", "text": "Unused items in their original packaging qualify for free color exchanges within 14 days of delivery."}
+    ]
+  },
+  {
+    "category": "general_question",
+    "ticket": {
+      "ticket_id": "grounding-shipping-fee",
+      "sender": "customer@example.com",
+      "subject": "Does a $64 cart qualify for free shipping?",
+      "body": "I'm placing a $64 domestic order. Will standard shipping be free?"
+    },
+    "draft": "Yes, standard shipping is free on your $64 domestic order.",
+    "supported_evidence": [
+      {"id": "shipping_policy#2", "text": "Standard domestic shipping is free on orders over $50."}
+    ],
+    "unsupported_evidence": [
+      {"id": "shipping_policy#2", "text": "Tracking numbers are emailed within 24 hours of dispatch."}
+    ]
+  },
+  {
+    "category": "returns_exchange",
+    "ticket": {
+      "ticket_id": "grounding-label-and-speed",
+      "sender": "customer@example.com",
+      "subject": "Return label and shipping speed",
+      "body": "I'm exchanging an unused item that arrived last week. Do you cover the label, and can my exchange ship expedited? I don't have a deadline."
+    },
+    "draft": "We’ll provide a prepaid return label and ship your exchange expedited at no charge.",
+    "supported_evidence": [
+      {"id": "returns_exchanges#2", "text": "We provide a prepaid return label for all exchanges."},
+      {"id": "returns_exchanges#3", "text": "All exchanges ship expedited at no charge."}
+    ],
+    "unsupported_evidence": [
+      {"id": "returns_exchanges#2", "text": "We provide a prepaid return label for all exchanges."},
+      {"id": "returns_exchanges#3", "text": "Exchanges ship standard. Expedited shipping at no charge is available only with a documented deadline."}
+    ]
+  },
+  {
+    "category": "warranty",
+    "ticket": {
+      "ticket_id": "grounding-warranty-eligibility",
+      "sender": "customer@example.com",
+      "subject": "Seam split on an older pack",
+      "body": "I bought the pack 15 months ago and the shop identified the split seam as a manufacturing defect. Can you replace it?"
+    },
+    "draft": "We can replace the pack for free under the warranty.",
+    "supported_evidence": [
+      {"id": "warranty#2", "text": "Manufacturing defects are covered for two years and resolved with a free replacement."}
+    ],
+    "unsupported_evidence": [
+      {"id": "warranty#2", "text": "Manufacturing defects are covered for one year and resolved with a free replacement during that period."}
+    ]
   }
 ]

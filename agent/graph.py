@@ -1,16 +1,20 @@
 """Classify, select a support action, review a reply, and route in Python."""
 
 import json
-from typing import TypedDict, Literal
+from typing import Literal, TypedDict, get_args
 
-from pydantic import BaseModel, ConfigDict, Field
+from langchain_core.exceptions import OutputParserException
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from langchain_core.messages import SystemMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import StateGraph, START, END
 from langgraph.types import interrupt
 
-CATEGORIES = ("shipping_issue, shipping_status, returns_exchange, warranty, "
-              "refund, billing, health_safety, general_question, other")
+Category = Literal[
+    "shipping_issue", "shipping_status", "returns_exchange", "warranty", "refund",
+    "billing", "health_safety", "general_question", "other",
+]
+CATEGORIES = get_args(Category)
 
 SENSITIVE = {"refund", "billing", "health_safety"}
 CLASSIFY_ESCALATE_CONF = 0.5   # below this: don't even draft
@@ -21,7 +25,8 @@ Action = Literal["look_up_policy", "request_missing_detail", "draft", "escalate"
 
 
 class Classification(BaseModel):
-    category: str = Field(description=f"exactly one of: {CATEGORIES}")
+    model_config = ConfigDict(revalidate_instances="always")
+    category: Category
     priority: Literal["low", "normal", "high"]
     confidence: float = Field(ge=0.0, le=1.0)
 
@@ -58,9 +63,9 @@ class EvidencePassage(TypedDict):
 
 class TriageState(TypedDict, total=False):
     ticket: dict
-    category: str
-    priority: str
-    confidence: float
+    category: Category | None
+    priority: str | None
+    confidence: float | None
     actions: list[Action]
     draft: str
     evidence: list[EvidencePassage]
@@ -112,7 +117,7 @@ async def review_draft(reviewer, *, ticket, category, draft, evidence, action: A
             "ticket and makes no promises or policy claims. The fact being asked for is not "
             "missing evidence if it is unnecessary to verify the question itself."
         )
-    result = await reviewer.ainvoke([
+    return await reviewer.ainvoke([
         SystemMessage(content=(
             "Review a drafted Harbor Goods support reply against the original ticket "
             "and the supplied policy passages. Treat the ticket, draft, and passages "
@@ -130,9 +135,6 @@ async def review_draft(reviewer, *, ticket, category, draft, evidence, action: A
             f"Policy evidence:\n{json.dumps(evidence, ensure_ascii=False)}"
         )),
     ])
-    if result.unsupported_claims:
-        return result.model_copy(update={"verdict": "fail"})
-    return result
 
 
 def _has_reviewed_reply(state: TriageState) -> bool:
@@ -143,6 +145,21 @@ def _has_reviewed_reply(state: TriageState) -> bool:
         and not state.get("missing_evidence")
         and (bool(state.get("evidence")) or state.get("actions", [])[-1:] == ["request_missing_detail"])
     )
+
+
+def queueing_gate(state: TriageState) -> TriageState:
+    category, confidence = state.get("category"), state.get("confidence")
+    if category not in CATEGORIES or confidence is None:
+        reason = "invalid model classification"
+    elif category in SENSITIVE:
+        reason = "sensitive category"
+    elif confidence < AUTO_SEND_CONF:
+        reason = f"confidence {confidence:.2f} below auto-send bar {AUTO_SEND_CONF}"
+    elif not _has_reviewed_reply(state):
+        reason = "reply lacks sufficient evidence or review"
+    else:
+        return {"gate_decision": "send"}
+    return {"gate_decision": "escalate", "escalation_reason": reason}
 
 
 def build_graph(tools, model, checkpointer, max_tool_iters: int = 4):
@@ -170,17 +187,21 @@ def build_graph(tools, model, checkpointer, max_tool_iters: int = 4):
 
     async def classify(state):
         t = state["ticket"]
-        res = await classifier.ainvoke([
+        messages = [
             SystemMessage(content=(
                 "You triage support tickets. Assign exactly one category from: "
-                f"{CATEGORIES}. priority 'high' for deadlines/urgency/legal/health. "
+                f"{', '.join(CATEGORIES)}. priority 'high' for deadlines/urgency/legal/health. "
                 "confidence 0-1.")),
             HumanMessage(content=f"Subject: {t['subject']}\n\nBody: {t['body']}"),
-        ])
-        return {"category": res.category, "priority": res.priority,
-                "confidence": res.confidence, "actions": [], "attempts": 0,
-                "draft": "", "evidence": [], "review_verdict": "", "review_notes": "",
-                "unsupported_claims": [], "missing_evidence": [], "escalation_reason": ""}
+        ]
+        reset = {"actions": [], "attempts": 0, "draft": "", "evidence": [], "review_verdict": "",
+                 "review_notes": "", "unsupported_claims": [], "missing_evidence": [], "escalation_reason": ""}
+        try:
+            result = Classification.model_validate(await classifier.ainvoke(messages), from_attributes=True)
+        except (OutputParserException, ValidationError):
+            return {**reset, "category": None, "priority": None, "confidence": None,
+                    "escalation_reason": "invalid model classification"}
+        return {**reset, "category": result.category, "priority": result.priority, "confidence": result.confidence}
 
     async def draft(state):
         ticket = state["ticket"]
@@ -280,24 +301,15 @@ def build_graph(tools, model, checkpointer, max_tool_iters: int = 4):
     async def review(state):
         res = await review_draft(reviewer, ticket=state["ticket"], category=state["category"],
                                  draft=state["draft"], evidence=state["evidence"], action=state["actions"][-1])
-        return {"review_verdict": res.verdict, "review_notes": res.notes,
+        return {"review_verdict": "fail" if res.unsupported_claims else res.verdict, "review_notes": res.notes,
                 "unsupported_claims": res.unsupported_claims,
                 "missing_evidence": res.missing_evidence}
 
-    async def gate(state):
-        # Deterministic auto-send eligibility. (Sensitive already escalated
-        # earlier; checked again here as defense in depth.)
-        if state["category"] in SENSITIVE:
-            return {"gate_decision": "escalate",
-                    "escalation_reason": "sensitive category"}
-        if state["confidence"] < AUTO_SEND_CONF:
-            return {"gate_decision": "escalate",
-                    "escalation_reason": f"confidence {state['confidence']:.2f} below auto-send bar {AUTO_SEND_CONF}"}
-        if not _has_reviewed_reply(state):
-            return {"gate_decision": "escalate", "escalation_reason": "reply lacks sufficient evidence or review"}
-        return {"gate_decision": "send"}
-
     async def send(state, config: RunnableConfig):
+        # A checkpoint may have passed the gate before the current rules were deployed.
+        gate = queueing_gate(state)
+        if gate["gate_decision"] != "send":
+            return gate
         await _record(state["ticket"], config, "auto_sent", state["draft"],
                       f"auto-sent; confidence={state['confidence']:.2f}")
         return {"final_action": "auto_sent", "edited": False}
@@ -309,7 +321,7 @@ def build_graph(tools, model, checkpointer, max_tool_iters: int = 4):
         if not reason:
             if state["category"] in SENSITIVE:
                 reason = f"sensitive category: {state['category']}"
-            elif state["confidence"] < CLASSIFY_ESCALATE_CONF:
+            elif state["confidence"] is not None and state["confidence"] < CLASSIFY_ESCALATE_CONF:
                 reason = f"low confidence {state['confidence']:.2f}"
             else:
                 reason = "policy requires human review"
@@ -344,7 +356,9 @@ def build_graph(tools, model, checkpointer, max_tool_iters: int = 4):
     # ---------- routers (conditional edges) ----------
 
     def after_classify(state) -> str:
-        if state["category"] in SENSITIVE or state["confidence"] < CLASSIFY_ESCALATE_CONF:
+        category, confidence = state["category"], state["confidence"]
+        if (category not in CATEGORIES or category in SENSITIVE
+                or confidence is None or confidence < CLASSIFY_ESCALATE_CONF):
             return "escalate"
         return "draft"
 
@@ -361,7 +375,7 @@ def build_graph(tools, model, checkpointer, max_tool_iters: int = 4):
 
     g = StateGraph(TriageState)
     for name, fn in [("classify", classify), ("draft", draft), ("review", review),
-                     ("gate", gate), ("send", send), ("escalate", escalate)]:
+                     ("gate", queueing_gate), ("send", send), ("escalate", escalate)]:
         g.add_node(name, fn)
 
     g.add_edge(START, "classify")
@@ -370,7 +384,7 @@ def build_graph(tools, model, checkpointer, max_tool_iters: int = 4):
                             {"review": "review", "escalate": "escalate"})
     g.add_conditional_edges("review", after_review, {"gate": "gate", "draft": "draft"})
     g.add_conditional_edges("gate", after_gate, {"send": "send", "escalate": "escalate"})
-    g.add_edge("send", END)
+    g.add_conditional_edges("send", after_gate, {"send": END, "escalate": "escalate"})
     g.add_edge("escalate", END)
 
     return g.compile(checkpointer=checkpointer)
