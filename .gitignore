@@ -1,4 +1,4 @@
-﻿# Python
+# Python
 __pycache__/
 *.py[cod]
 *.egg-info/
@@ -12,9 +12,15 @@ venv/
 
 # Local database - regenerate with: python scripts/seed_db.py
 data/triage.db
+data/triage.db-*
+data/checkpoints.db*
+eval/.runs/
 
 # OS / editor cruft
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
+data/checkpoints.db
+.pytest_tmp/
+.pytest_cache/

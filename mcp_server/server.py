@@ -1,44 +1,45 @@
+import json
+import os
 import re
 import sqlite3
+from contextlib import closing
 from pathlib import Path
+from typing import Literal
 
 from mcp.server.fastmcp import FastMCP
 
 ROOT= Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 KB_DIR = DATA / "kb"
-DB_PATH = DATA / "triage.db"
+DB_PATH = Path(os.environ.get("HARBOR_TRIAGE_DB", DATA / "triage.db"))
 
 mcp = FastMCP("harvor-triage")
 
 def _kb_chunks():
-    """Split every KB markdown file into paragraph_sized chunks."""
-    chunks=[]
+    """Split each KB file into passages numbered in document order."""
+    chunks = []
     for path in sorted(KB_DIR.glob("*.md")):
-        text=path.read_text(encoding="utf-8-sig")
-        for para in (p.strip() for p in text.split("\n\n")):
-            if para:
-                chunks.append((path.stem,para))
+        text = path.read_text(encoding="utf-8-sig")
+        passages = (part.strip() for part in text.split("\n\n") if part.strip())
+        for index, passage in enumerate(passages, start=1):
+            chunks.append((f"{path.stem}#{index}", passage))
     return chunks
 
 @mcp.tool()
-def search_kb(query:str)->str:
-    """ Here we have the query and it is made into words and where that word
-    are compared again with each of the documents text in the knowledge base and then it
-    calclulates scores where it is no. of words match for each document, and i returns a list 
-    of scores for each document"""
-    q_terms=set(re.findall(r"[a-z0-9]+",query.lower()))
-    scored=[]
-    for source,text in _kb_chunks():
-        t_terms=re.findall(r"[a-z0-9]+", text.lower())
-        overlap=sum(1 for w in t_terms if w in q_terms)
+def search_kb(query: str) -> str:
+    """Return up to three relevant policy passages as a JSON array of id/text objects."""
+    q_terms = set(re.findall(r"[a-z0-9]+", query.lower()))
+    scored = []
+    for passage_id, text in _kb_chunks():
+        t_terms = re.findall(r"[a-z0-9]+", text.lower())
+        overlap = sum(1 for word in t_terms if word in q_terms)
         if overlap:
-            scored.append((overlap,source,text))
+            scored.append((overlap, passage_id, text))
     scored.sort(key=lambda x: -x[0])
-    top=scored[:3]
-    if not top:
-        return "No relevant policy found for that query."
-    return "\n\n\n\n".join(f"[source:{s}]\n{txt}" for _,s,txt in top)
+    return json.dumps(
+        [{"id": passage_id, "text": text} for _, passage_id, text in scored[:3]],
+        ensure_ascii=False,
+    )
 
 @mcp.tool()
 def get_customer_history(email: str)->str:
@@ -73,37 +74,64 @@ def get_customer_history(email: str)->str:
     return "\n".join(lines)
 
 
+def _ensure_decision_schema(conn: sqlite3.Connection) -> None:
+    """Add decision metadata to databases seeded before durable approval."""
+    for table in ("outbox", "audit_log"):
+        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if "idempotency_key" not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN idempotency_key TEXT")
+        if "edited" not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN edited INTEGER NOT NULL DEFAULT 0")
+        conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {table}_decision_key ON {table}(idempotency_key)")
+
+
 @mcp.tool()
 def record_decision(
-    ticket_id:str,
-    recipient:str,
-    action:str,
-    body:str="",
-    reason:str="",
-)->str:
-    """Record the final outcome of handling a ticket. ALWAYS call this once per
-    ticket as the last step. `action` is 'auto_sent' (an approved reply goes to
-    the customer) or 'escalated' (handed to a human, no reply sent). When
-    action is 'auto_sent', `body` is the reply text and it is written to the
-    outbox. `reason` is a short justification. Nothing is emailed."""
-    conn=sqlite3.connect(DB_PATH)
-    cur=conn.cursor()
-    cur.execute("INSERT INTO audit_log (ticket_id,final_action,reason) VALUES (?,?,?)",
-                (ticket_id,action,reason),
-                )
-    wrote=False
-    if action=="auto_sent":
-        cur.execute(
-            "INSERT INTO outbox (ticket_id,sender,body,action) VALUES (?,?,?,?)",
-            (ticket_id,recipient,body,action),
+    ticket_id: str,
+    recipient: str,
+    action: Literal["auto_sent", "human_approved", "human_edited", "escalated"],
+    body: str = "",
+    reason: str = "",
+    idempotency_key: str = "",
+) -> str:
+    """Audit a final decision and queue its reply locally when applicable.
+
+    Reuse the same idempotency key when retrying a decision. Escalated
+    decisions are audit-only. All other actions require non-empty reply text.
+    """
+    enqueue = action != "escalated"
+    if enqueue and not body.strip():
+        raise ValueError("A queued reply requires non-empty text.")
+    key = idempotency_key or f"ticket:{ticket_id}"
+    edited = action == "human_edited"
+
+    with closing(sqlite3.connect(DB_PATH)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _ensure_decision_schema(conn)
+        inserted = conn.execute(
+            """INSERT INTO audit_log (ticket_id, final_action, reason, idempotency_key, edited)
+               VALUES (?, ?, ?, ?, ?) ON CONFLICT(idempotency_key) DO NOTHING""",
+            (ticket_id, action, reason, key, edited),
         )
-        wrote=True
-    conn.commit()
-    conn.close()
-    msg=f"Recorded '{action}' for{ticket_id}."
-    if wrote:
-        msg+="Reply written to outbox."
-    return msg
+        if inserted.rowcount == 0:
+            prior = conn.execute(
+                """SELECT audit_log.ticket_id, audit_log.final_action, outbox.sender, outbox.body
+                   FROM audit_log LEFT JOIN outbox USING (idempotency_key)
+                   WHERE audit_log.idempotency_key = ?""",
+                (key,),
+            ).fetchone()
+            expected = (ticket_id, action, recipient if enqueue else None, body if enqueue else None)
+            if prior != expected:
+                raise ValueError("This idempotency key already has a different final decision.")
+            return f"Decision '{action}' for {ticket_id} already recorded."
+        if enqueue:
+            conn.execute(
+                """INSERT INTO outbox (ticket_id, sender, body, action, idempotency_key, edited)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (ticket_id, recipient, body, action, key, edited),
+            )
+
+    return f"Recorded '{action}' for {ticket_id}." + (" Reply written to outbox." if enqueue else "")
 
 
 if __name__=="__main__":

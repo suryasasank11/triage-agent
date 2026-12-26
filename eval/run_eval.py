@@ -1,5 +1,5 @@
 """
-M4: offline eval over the gold set.
+M4: decision regression eval over the original 12 tickets.
 
 For each gold ticket we run the graph and read the AGENT's decision:
   - if the graph PAUSES (hits __interrupt__), the agent chose to escalate
@@ -13,32 +13,26 @@ Metrics:
     (agent auto-sent something a human should have handled)
   - Over-escalation count  (safe but annoying: escalated something routine)
 
-Writes a per-ticket trace to eval/last_run_trace.jsonl.
+Writes a per-ticket trace to eval/.runs/regression.jsonl.
 
 Run (PowerShell):  python -m eval.run_eval
 """
 
 import asyncio
 import json
-import sqlite3
-import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from dotenv import load_dotenv
 from langchain_anthropic import ChatAnthropic
-from langchain_mcp_adapters.client import MultiServerMCPClient
 from langgraph.checkpoint.memory import InMemorySaver
 
 from agent.graph import build_graph
+from eval.runtime import MODEL, ROOT, RUNS, eval_tools
 
-load_dotenv()
-ROOT = Path(__file__).resolve().parent.parent
-SERVER = str(ROOT / "mcp_server" / "server.py")
 TICKETS = ROOT / "data" / "tickets.jsonl"
 GOLD = ROOT / "data" / "gold.jsonl"
-TRACE = ROOT / "eval" / "last_run_trace.jsonl"
-DB = ROOT / "data" / "triage.db"
-MODEL = "claude-haiku-4-5-20251001"
+TRACE = RUNS / "regression.jsonl"
 
 
 def load_jsonl(p: Path):
@@ -127,31 +121,24 @@ def print_report(rows, s):
     print("=" * 64)
 
 
-def cleanup_eval_rows(gold_ids):
-    conn = sqlite3.connect(DB)
-    cur = conn.cursor()
-    qs = ",".join("?" * len(gold_ids))
-    cur.execute(f"DELETE FROM outbox WHERE ticket_id IN ({qs})", gold_ids)
-    cur.execute(f"DELETE FROM audit_log WHERE ticket_id IN ({qs})", gold_ids)
-    conn.commit()
-    conn.close()
+async def run_regression(model):
+    with TemporaryDirectory(prefix="harbor-regression-") as directory:
+        async with eval_tools(Path(directory) / "triage.db") as tools:
+            return await evaluate(tools, model)
 
 
 async def main():
-    client = MultiServerMCPClient({
-        "harbor": {"command": sys.executable, "args": [SERVER], "transport": "stdio"}})
-    tools = await client.get_tools()
+    load_dotenv()
     model = ChatAnthropic(model=MODEL, temperature=0, max_tokens=1024)
 
     print("Running eval over the gold set (one graph run per ticket)...")
-    rows = await evaluate(tools, model)
+    rows = await run_regression(model)
 
+    TRACE.parent.mkdir(parents=True, exist_ok=True)
     TRACE.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
     s = summarize(rows)
     print_report(rows, s)
     print(f"\nPer-ticket trace written to {TRACE.relative_to(ROOT)}")
-
-    cleanup_eval_rows([r["ticket_id"] for r in rows])
 
 
 if __name__ == "__main__":

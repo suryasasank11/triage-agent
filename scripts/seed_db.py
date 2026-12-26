@@ -41,9 +41,9 @@ TICKET_HISTORY = [
 ]
 
 
-def main() -> None:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+def seed_database(db_path: Path) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
     cur = conn.cursor()
 
     # Clean slate on every run.
@@ -76,6 +76,8 @@ def main() -> None:
             sender     TEXT NOT NULL,
             body       TEXT NOT NULL,
             action     TEXT NOT NULL,
+            idempotency_key TEXT,
+            edited     INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL DEFAULT (datetime('now'))
         )
     """)
@@ -89,9 +91,13 @@ def main() -> None:
             review_verdict TEXT,
             final_action  TEXT,
             reason        TEXT,
+            idempotency_key TEXT,
+            edited        INTEGER NOT NULL DEFAULT 0,
             created_at    TEXT NOT NULL DEFAULT (datetime('now'))
         )
     """)
+    cur.execute("CREATE UNIQUE INDEX outbox_decision_key ON outbox (idempotency_key)")
+    cur.execute("CREATE UNIQUE INDEX audit_log_decision_key ON audit_log (idempotency_key)")
 
     cur.executemany(
         "INSERT INTO customers (email, name, signup_date, tier) VALUES (?, ?, ?, ?)",
@@ -106,6 +112,9 @@ def main() -> None:
     conn.commit()
     conn.close()
 
+
+def main() -> None:
+    seed_database(DB_PATH)
     print(f"Seeded {DB_PATH}")
     print(f"  customers      : {len(CUSTOMERS)}")
     print(f"  ticket_history : {len(TICKET_HISTORY)}")

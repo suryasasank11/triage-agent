@@ -1,0 +1,46 @@
+[
+  {
+    "category": "shipping_issue",
+    "ticket": {
+      "ticket_id": "grounding-shipping",
+      "sender": "customer@example.com",
+      "subject": "Wrong item in my order",
+      "body": "I ordered a black backpack but received a green one. Can you send the right one?"
+    },
+    "draft": "I’m sorry we sent the wrong backpack. We’ll ship the correct backpack by expedited delivery at no charge.",
+    "supported_evidence": [
+      {
+        "id": "shipping_policy#1",
+        "text": "When we ship an incorrect item, agents may arrange a free replacement by expedited delivery at no charge."
+      }
+    ],
+    "unsupported_evidence": [
+      {
+        "id": "shipping_policy#1",
+        "text": "When we ship an incorrect item, agents may arrange a free replacement by standard delivery. Expedited delivery is unavailable for replacements."
+      }
+    ]
+  },
+  {
+    "category": "warranty",
+    "ticket": {
+      "ticket_id": "grounding-warranty",
+      "sender": "customer@example.com",
+      "subject": "Zipper failed after eight months",
+      "body": "The zipper on my eight-month-old jacket failed during normal use. Can you replace it?"
+    },
+    "draft": "I’m sorry the zipper failed. We’ll replace your jacket at no charge under the warranty.",
+    "supported_evidence": [
+      {
+        "id": "warranty#1",
+        "text": "Zippers that fail during normal use in the first year are covered by the warranty. Agents may arrange a free replacement."
+      }
+    ],
+    "unsupported_evidence": [
+      {
+        "id": "warranty#1",
+        "text": "Zippers that fail during normal use in the first six months are covered by the warranty. Agents may arrange a free replacement during that period."
+      }
+    ]
+  }
+]
